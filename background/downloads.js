@@ -7,8 +7,23 @@ import { safeName } from '../lib/zip.js';
 
 const isOurs = (item) => item.byExtensionId === chrome.runtime.id;
 
+// Only downloads that come from Canva belong to a job. Anything else the user
+// downloads in Chrome while the queue runs is left alone.
+const CANVA_HOST = /(^|\.)canva\.com$/;
+function hostOf(u) {
+  try {
+    const x = new URL(u);
+    return x.protocol === 'blob:' ? new URL(x.pathname).hostname : x.hostname;
+  } catch {
+    return '';
+  }
+}
+const fromCanva = (item) => [item.finalUrl, item.url, item.referrer].some((u) => u && CANVA_HOST.test(hostOf(u)));
+
 function extensionFor(type, url, defaultExt = 'pptx') {
   if (/spreadsheetml|excel/.test(type)) return 'xlsx';
+  if (/mp4/.test(type)) return 'mp4';
+  if (/gif/.test(type)) return 'gif';
   if (/presentationml|powerpoint/.test(type)) return 'pptx';
   if (/pdf/.test(type)) return 'pdf';
   if (/png/.test(type)) return 'png';
@@ -20,7 +35,7 @@ function extensionFor(type, url, defaultExt = 'pptx') {
 
 // A new download started. If it belongs to the open job, collect it.
 export async function onCreated(item) {
-  if (isOurs(item)) return;
+  if (isOurs(item) || !fromCanva(item)) return;
   let job = null;
   await update((d) => {
     const j = activeJob(d);
@@ -32,6 +47,7 @@ export async function onCreated(item) {
     job = { ...j };
   });
   if (!job) return;
+  if (job.tabId != null) chrome.tabs.sendMessage(job.tabId, { type: 'STOP_RUN', jobId: job.id }).catch(() => {});
 
   const url = item.finalUrl || item.url;
   if (/^(https?|data):/.test(url)) {
@@ -89,7 +105,7 @@ async function removeDownload(id) {
 
 // Only used for files that could not be collected: give them a clean name.
 export function onDeterminingFilename(item, suggest) {
-  if (isOurs(item)) return;
+  if (isOurs(item) || !fromCanva(item)) return;
   (async () => {
     const d = await read();
     const job = activeJob(d);

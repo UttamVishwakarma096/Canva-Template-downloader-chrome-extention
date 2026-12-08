@@ -223,7 +223,7 @@ async function status() {
     else counts[j.state]++;
   }
   const waiting = counts.queued + counts.active;
-  const perJob = (s.minWaitSec + s.maxWaitSec) / 2 + WORK_SEC_PER_JOB;
+  const perJob = (s.minWaitSec + s.maxWaitSec) / 2 + (s.format === 'mp4' ? 90 : WORK_SEC_PER_JOB); // videos render slowly
   const leftToday = Math.max(0, s.perDay - d.stats.dayCount);
   let eta = '';
   if (waiting) {
@@ -278,6 +278,16 @@ async function status() {
 }
 
 // ---------- messages from popup, options, picker and runner ----------
+
+// Canva pages (picker and runner content scripts) may only use these messages.
+// Everything else must come from the extension's own pages (popup, Settings).
+const EXT_ORIGIN = `chrome-extension://${chrome.runtime.id}/`;
+const fromExtensionPage = (sender) => (sender.url || '').startsWith(EXT_ORIGIN);
+const CONTENT_SCRIPT_TYPES = new Set(['ADD_MANY', 'GET_SETTINGS', 'STEP', 'RESULT', 'NAVIGATE_JOB', 'GET_JOB_STATUS']);
+// The runner must be in a tab the job is using (the editor tab, or the
+// template tab it started from while it switches over).
+const fromJobTab = (job, sender) =>
+  fromExtensionPage(sender) || (!!sender.tab && (sender.tab.id === job.tabId || sender.tab.id === job.templateTabId));
 
 const handlers = {
   ADD_MANY: (m) => addMany(m.items),
@@ -449,25 +459,32 @@ const handlers = {
     update((d) => {
       d.premiumQueue = [];
     }),
-  STEP: (m) =>
-    update((d) => {
+  STEP: async (m, sender) => {
+    const ok = (j) => j && j.id === m.jobId && j.state !== 'downloading' && fromJobTab(j, sender);
+    const cur = activeJob(await read());
+    if (!ok(cur)) return;
+    // The runner repeats the same step every few seconds to show it is alive.
+    // Saving the whole queue each time is wasteful: refresh at most every 15 s.
+    if (cur.state === 'clicking' && cur.step === m.step && Date.now() - cur.updatedAt < 15000) return;
+    return update((d) => {
       const j = activeJob(d);
-      if (j && j.id === m.jobId && j.state !== 'downloading') {
+      if (ok(j)) {
         j.state = 'clicking';
         j.step = m.step;
         j.updatedAt = Date.now();
       }
-    }),
-  RESULT: async (m) => {
+    });
+  },
+  RESULT: async (m, sender) => {
     const d = await read();
     const j = activeJob(d);
-    if (!j || j.id !== m.jobId || j.state === 'downloading') return;
+    if (!j || j.id !== m.jobId || j.state === 'downloading' || !fromJobTab(j, sender)) return;
     await finishJob(m.jobId, { kind: m.kind, error: m.error });
   },
-  NAVIGATE_JOB: async (m) => {
+  NAVIGATE_JOB: async (m, sender) => {
     const d = await read();
     const job = activeJob(d);
-    if (!job || job.id !== m.jobId || !job.tabId) return;
+    if (!job || job.id !== m.jobId || !job.tabId || !fromJobTab(job, sender)) return;
     try {
       const u = new URL(m.url, 'https://www.canva.com');
       if (/(^|\.)canva\.com$/.test(u.hostname) && /^\/design/.test(u.pathname)) {
@@ -497,9 +514,13 @@ const handlers = {
 };
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  if (!msg || msg.target === 'offscreen') return;
-  const fn = handlers[msg.type];
+  if (!msg || msg.target === 'offscreen' || sender.id !== chrome.runtime.id) return;
+  const fn = Object.hasOwn(handlers, msg.type) ? handlers[msg.type] : null;
   if (!fn) return;
+  if (!fromExtensionPage(sender) && !CONTENT_SCRIPT_TYPES.has(msg.type)) {
+    sendResponse({ error: 'not allowed' });
+    return;
+  }
   Promise.resolve(fn(msg, sender))
     .then((r) => sendResponse(r === undefined ? { ok: true } : r))
     .catch((e) => sendResponse({ error: e.message }));

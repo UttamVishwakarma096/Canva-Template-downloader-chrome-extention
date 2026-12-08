@@ -6,6 +6,7 @@
 
   const S = self.CANVA_SELECTORS;
   let runningJob = null;
+  let stopped = false; // set when the file has started downloading
 
   const norm = (s) => (s || '').replace(/\s+/g, ' ').trim().toLowerCase();
   const labelOf = (el) => norm(el.getAttribute('aria-label') || el.textContent);
@@ -16,18 +17,33 @@
     return r.width > 0 && r.height > 0 && !el.closest('[aria-hidden="true"]') && !el.disabled;
   }
 
+  // Compares words first and measures layout only for elements that match,
+  // which is much cheaper on Canva's large editor page.
   function findByText(words) {
-    const els = [...document.querySelectorAll(S.clickable)].filter(visible);
+    const els = [...document.querySelectorAll(S.clickable)].map((el) => [el, labelOf(el)]);
     const want = words.map(norm);
     for (const w of want) {
-      const hit = els.find((el) => labelOf(el) === w);
-      if (hit) return hit;
+      const hit = els.find(([el, l]) => l === w && visible(el));
+      if (hit) return hit[0];
     }
     for (const w of want) {
-      const hit = els.find((el) => labelOf(el).startsWith(w));
-      if (hit) return hit;
+      const hit = els.find(([el, l]) => l.startsWith(w) && visible(el));
+      if (hit) return hit[0];
     }
     return null;
+  }
+
+  // Elements around text that contains one of the words, in page order.
+  // Walking text nodes is far cheaper than checking every element's text.
+  function elementsWithText(want) {
+    const out = new Set();
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      const t = norm(n.nodeValue);
+      if (!t || t.length > 200 || !want.some((w) => t.includes(w))) continue;
+      for (let el = n.parentElement, i = 0; el && el !== document.body && i < 8; el = el.parentElement, i++) out.add(el);
+    }
+    return [...out].sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1));
   }
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -107,18 +123,26 @@
     return hit || null;
   }
 
-  // ─── Format option inside the open file-type listbox (PPTX or XLSX) ────────
-  function findFormatOption(triggerEl, format = 'pptx') {
-    const want = (format === 'xlsx' ? S.xlsxOption : S.pptxOption).map(norm);
+  // Words and "is selected" test for each file type.
+  const FORMAT_WORDS = {
+    pptx: () => ({ option: S.pptxOption, selected: S.pptxSelected, inner: /pptx|powerpoint/i }),
+    xlsx: () => ({ option: S.xlsxOption, selected: S.xlsxSelected, inner: /xlsx|excel/i }),
+    mp4: () => ({ option: S.mp4Option, selected: S.mp4Selected, inner: /mp4/i }),
+  };
+  const formatWords = (format) => (FORMAT_WORDS[format] || FORMAT_WORDS.pptx)();
 
-    // Filter elements that are visible and contain the format words
-    const matching = [...document.querySelectorAll('*')].filter((el) => {
-      if (!visible(el)) return false;
+  // ─── Format option inside the open file-type listbox (PPTX, XLSX or MP4) ──
+  function findFormatOption(triggerEl, format = 'pptx') {
+    const want = formatWords(format).option.map(norm);
+
+    // Visible, option-sized elements whose text contains the format words
+    const matching = elementsWithText(want).filter((el) => {
       if (triggerEl && (triggerEl === el || triggerEl.contains(el))) return false;
-      const r = el.getBoundingClientRect();
-      if (r.width > 600 || r.height > 150 || r.width < 50 || r.height < 15) return false;
       const txt = norm(el.textContent);
-      return want.some((w) => txt.includes(w));
+      if (!want.some((w) => txt.includes(w))) return false;
+      if (!visible(el)) return false;
+      const r = el.getBoundingClientRect();
+      return !(r.width > 600 || r.height > 150 || r.width < 50 || r.height < 15);
     });
 
     if (!matching.length) return null;
@@ -152,7 +176,7 @@
     if (!el) return;
     el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     press(el);
-    const regex = format === 'xlsx' ? /xlsx|excel/i : /pptx|powerpoint/i;
+    const regex = formatWords(format).inner;
     const innerText = [...el.querySelectorAll('*')].find((c) => {
       const t = norm(c.textContent);
       return regex.test(t);
@@ -188,23 +212,29 @@
   }
 
   // Waits until check() returns truthy, watching DOM mutations
+  // Canva's editor changes the page many times a second, so check() runs at
+  // most every 120 ms instead of on every change.
   function waitFor(check, seconds) {
     return new Promise((resolve) => {
       const first = check();
       if (first) return resolve(first);
+      let pending = null;
+      const finish = (value) => {
+        obs.disconnect();
+        clearTimeout(timer);
+        clearTimeout(pending);
+        resolve(value);
+      };
       const obs = new MutationObserver(() => {
-        const hit = check();
-        if (hit) {
-          obs.disconnect();
-          clearTimeout(timer);
-          resolve(hit);
-        }
+        if (pending) return;
+        pending = setTimeout(() => {
+          pending = null;
+          const hit = check();
+          if (hit) finish(hit);
+        }, 120);
       });
       obs.observe(document.documentElement, { childList: true, subtree: true, attributes: true });
-      const timer = setTimeout(() => {
-        obs.disconnect();
-        resolve(null);
-      }, seconds * 1000);
+      const timer = setTimeout(() => finish(null), seconds * 1000);
     });
   }
 
@@ -599,7 +629,7 @@
     press(menuItem);
     await sleep(600);
 
-    // ── Step 3: Select Requested Format (PPTX or XLSX) ──────────────────────
+    // ── Step 3: Select Requested Format (PPTX, XLSX or MP4) ─────────────────
     if (isBlockedByPaywall(hasPremiumAccount)) {
       return result('skip', hasPremiumAccount ? 'Paywall encountered on Pro account' : 'Needs Canva Pro / Premium template');
     }
@@ -617,7 +647,7 @@
       if (!m) return false;
       const t = norm(m.textContent);
       const aria = norm(m.getAttribute('aria-label') || '');
-      const regex = format === 'xlsx' ? S.xlsxSelected : S.pptxSelected;
+      const regex = formatWords(format).selected;
       return regex.test(t) || regex.test(aria);
     };
 
@@ -679,8 +709,11 @@
     }
 
     // Keep watchdog refreshed while Canva compiles the file on its servers
-    for (let i = 0; i < 25; i++) {
+    // (a video can take several minutes to render).
+    const rounds = Math.ceil(((S.renderWaitSec && S.renderWaitSec[format]) || 75) / 3);
+    for (let i = 0; i < rounds && !stopped; i++) {
       await sleep(3000);
+      if (stopped) return;
       if (isBlockedByPaywall(hasPremiumAccount)) {
         return result('skip', hasPremiumAccount ? 'Paywall encountered on Pro account' : 'Needs Canva Pro / Premium template');
       }
@@ -689,7 +722,7 @@
       const btn = findFinalDownload(hasPremiumAccount);
       if (btn && !btn.disabled) {
         const body = norm(document.body.innerText).slice(0, 200000);
-        const preparing = /preparing|generating|processing|creating your file|downloading/.test(body);
+        const preparing = S.preparingSigns.test(body);
         if (!preparing) {
           press(btn);
         }
@@ -698,14 +731,22 @@
   }
 
   window.addEventListener('message', (ev) => {
-    if (ev.data && ev.data.type === '__CANVA_OPEN_URL__' && ev.data.url && runningJob) {
+    if (ev.source !== window) return; // ignore messages from frames and other windows
+    if (ev.data && ev.data.type === '__CANVA_OPEN_URL__' && typeof ev.data.url === 'string' && runningJob) {
       send({ type: 'NAVIGATE_JOB', jobId: runningJob, url: ev.data.url });
     }
   });
 
   chrome.runtime.onMessage.addListener((msg) => {
+    // The file has started downloading: stop clicking Download again, so Canva
+    // does not make (or render) the same file twice.
+    if (msg && msg.type === 'STOP_RUN' && msg.jobId === runningJob) {
+      stopped = true;
+      return;
+    }
     if (!msg || msg.type !== 'RUN' || msg.jobId === runningJob) return;
     runningJob = msg.jobId;
+    stopped = false;
     run(msg.jobId, msg.afterUse, {
       format: msg.format,
       hasPremiumAccount: msg.hasPremiumAccount,

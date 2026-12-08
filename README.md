@@ -1,6 +1,6 @@
-# Canva Bulk PPTX & XLSX Downloader (Chrome extension)
+# Canva Bulk PPTX, XLSX & Video Downloader (Chrome extension)
 
-You pick Canva templates quickly while you browse. The extension then downloads them one by one as PPTX (PowerPoint) or XLSX (Microsoft Excel spreadsheet), at a slow and steady pace, and packs them into ZIP files. It can run 24/7. Supports both Free accounts and Canva Pro/Premium accounts with dedicated premium-only filtering.
+You pick Canva templates quickly while you browse. The extension then downloads them one by one as PPTX (PowerPoint), XLSX (Microsoft Excel spreadsheet) or MP4 (video), at a slow and steady pace, and packs them into ZIP files. It can run 24/7. Supports both Free accounts and Canva Pro/Premium accounts with dedicated premium-only filtering.
 
 Please read the "Read this first" part of the architecture document. Automatic clicking on Canva is against Canva's Terms of Use, so use this only for your own work, slowly, on your own account. Never share or sell the downloaded templates.
 
@@ -26,7 +26,8 @@ Canva changes its website often. The extension finds buttons by their words, and
 
 1. Log in to Canva in Chrome (Free or Canva Pro account).
 2. Choose your preferences:
-   - Select your desired format: **PPTX** or **XLSX** in the popup or Settings.
+   - Select your desired format: **PPTX**, **XLSX** or **MP4** (video) in the popup or Settings.
+     Videos take Canva 1 to 5 minutes each to make (the extension waits up to 10 minutes) and are big files, so set **Templates in one ZIP** to 10 to 20. One ZIP is kept under 3.5 GB.
    - If using a Canva Pro account, check **Pro Account**.
    - If you want to download only premium templates, check **⭐ Only Premium** or use the **⭐ Tick Premium only** button on Canva pages.
 3. Build the queue:
@@ -52,7 +53,7 @@ Open the popup and click **Settings**.
 
 | Setting | Default |
 | --- | --- |
-| Download format | PPTX (`pptx` or `xlsx`) |
+| Download format | PPTX (`pptx`, `xlsx` or `mp4`) |
 | Canva Pro account | Off (turn on when logged in with Canva Pro) |
 | Premium templates only | Off (turn on to queue/download only Pro templates) |
 | Folder in Downloads | Canva Templates |

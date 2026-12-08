@@ -222,8 +222,10 @@ export async function watchdog() {
   const s = await settings();
   const d = await read();
   const job = activeJob(d);
-  if (isActive(job) && Date.now() - job.updatedAt > s.jobTimeoutSec * 1000) {
-    await finishJob(job.id, { kind: 'retry', error: `No progress for ${s.jobTimeoutSec} seconds at step "${job.step}"` });
+  // A video file can be large: give the download itself more time.
+  const limitSec = job && job.state === 'downloading' ? Math.max(s.jobTimeoutSec, 600) : s.jobTimeoutSec;
+  if (isActive(job) && Date.now() - job.updatedAt > limitSec * 1000) {
+    await finishJob(job.id, { kind: 'retry', error: `No progress for ${limitSec} seconds at step "${job.step}"` });
     return;
   }
   if (!job && d.state.running) await tick();

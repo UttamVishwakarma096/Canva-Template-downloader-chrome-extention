@@ -54,6 +54,12 @@ self.CANVA_SELECTORS = {
     'Spreadsheet (.xlsx)',
   ],
   xlsxSelected: /xlsx|excel|microsoft excel/i,
+  mp4Option: ['MP4 Video', 'MP4'],
+  mp4Selected: /mp4/i,
+  // Words Canva shows while it is still making the file (videos take minutes).
+  preparingSigns: /preparing|generating|processing|creating your file|downloading|rendering|exporting|your video is being/,
+  // Seconds to keep waiting after clicking Download, per file type.
+  renderWaitSec: { pptx: 75, xlsx: 75, mp4: 600 },
   finalDownload: ['Download'],
 
   // Signs that something needs you or is Pro/Premium inside dialogs or panels. Lower case.
