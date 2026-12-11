@@ -9,7 +9,15 @@ self.CANVA_SELECTORS = {
   clickable: 'button, [role="button"], a[href], [role="menuitem"], [role="option"], [role="tab"], [role="link"]',
 
   // Step 1, on the template page.
-  useTemplate: ['Use this template', 'Customize this template', 'Customise this template', 'Use template'],
+  useTemplate: [
+    'Use this template',
+    'Customize this template',
+    'Customise this template',
+    'Use template',
+    'Use this Pro template',
+    'Customize this Pro template',
+    'Customise this Pro template',
+  ],
 
   // Signs that the primary CTA on a template page requires Canva Pro / Premium
   proCtaButtons: [

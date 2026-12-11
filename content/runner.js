@@ -190,12 +190,17 @@
   function findFinalDownload(hasPremiumAccount = false) {
     const want = S.finalDownload.map(norm);
     const allButtons = [...document.querySelectorAll('button, [role="button"]')].filter(visible);
+    const isBlockedBtn = (txt, aria) =>
+      txt.includes('pay and download') ||
+      aria.includes('pay and download') ||
+      txt.includes('watermarked draft') ||
+      aria.includes('watermarked draft');
 
     const downloadButtons = allButtons.filter((b) => {
       const txt = norm(b.textContent);
       const aria = norm(b.getAttribute('aria-label') || '');
-      if (txt.includes('pay and download')) return false;
-      if (!hasPremiumAccount && txt.includes('download with canva pro')) return false;
+      if (isBlockedBtn(txt, aria)) return false;
+      if (!hasPremiumAccount && (txt.includes('download with canva pro') || aria.includes('download with canva pro'))) return false;
       return want.includes(txt) || want.includes(aria) || (hasPremiumAccount && (txt.includes('download with canva pro') || aria.includes('download with canva pro')));
     });
 
@@ -205,8 +210,9 @@
 
     return allButtons.find((b) => {
       const txt = norm(b.textContent);
-      if (txt.includes('pay and download')) return false;
-      if (!hasPremiumAccount && txt.includes('download with canva pro')) return false;
+      const aria = norm(b.getAttribute('aria-label') || '');
+      if (isBlockedBtn(txt, aria)) return false;
+      if (!hasPremiumAccount && (txt.includes('download with canva pro') || aria.includes('download with canva pro'))) return false;
       return txt.startsWith('download') && b.getBoundingClientRect().width > 100;
     }) || null;
   }
@@ -485,6 +491,63 @@
     );
   }
 
+  function findUseTemplate() {
+    const hit = findByText(S.useTemplate);
+    if (hit) return hit;
+    const want = S.useTemplate.map(norm);
+    const els = [...document.querySelectorAll(S.clickable)].map((el) => [el, labelOf(el).replace(/^pro\s+/, '')]);
+    for (const w of want) {
+      const m = els.find(([el, l]) => (l === w || l.startsWith(w)) && visible(el));
+      if (m) return m[0];
+    }
+    return null;
+  }
+
+  // On a Canva Pro account, informational badges ("Canva Pro template",
+  // "Included with Canva Pro", "Download with Canva Pro", "Pro feature") are
+  // normal and must NOT trigger a skip. Only block when an explicit checkout /
+  // upgrade CTA is actually gating the template or download.
+  function hasActivePaywallForPro() {
+    if (S.editorPath.test(location.pathname) && findFinalDownload(true)) {
+      return false;
+    }
+
+    const paywallCtas = [
+      'pay and download',
+      'buy this template',
+      'unlock this template',
+      'unlock with canva pro',
+      'upgrade to canva pro',
+      'upgrade to pro',
+      'try canva pro for free',
+      'start free pro trial',
+      'start your free trial',
+      'start free trial',
+      'start 30-day free trial',
+      'subscribe to canva pro',
+    ];
+
+    const matchesPaywallCta = (btn) => {
+      const txt = norm(btn.textContent);
+      const aria = norm(btn.getAttribute('aria-label') || '');
+      return paywallCtas.some((w) => txt === w || aria === w || txt.startsWith(w) || aria.startsWith(w));
+    };
+
+    const dialogs = [...document.querySelectorAll('[role="dialog"], [aria-modal="true"], [data-modal="true"]')].filter(visible);
+    for (const d of dialogs) {
+      const buttons = [...d.querySelectorAll('button, [role="button"], a[href]')].filter(visible);
+      if (buttons.some(matchesPaywallCta)) return true;
+    }
+
+    if (!S.editorPath.test(location.pathname) && !findUseTemplate()) {
+      const mainButtons = [...document.querySelectorAll(S.clickable)]
+        .filter((el) => visible(el) && !el.closest('header, nav, [role="banner"], [role="navigation"]'));
+      if (mainButtons.some(matchesPaywallCta)) return true;
+    }
+
+    return false;
+  }
+
   // Checks if download is blocked by a paywall
   function isBlockedByPaywall(hasPremiumAccount = false) {
     if (!hasPremiumAccount) {
@@ -496,9 +559,7 @@
         hasPremiumInDownloadPanel()
       );
     }
-    // For users with Canva Pro account, Pro templates are allowed.
-    // Only block if an actual paywall dialog/overlay is actively showing.
-    return hasProDialog() || isPaywallVisible();
+    return hasActivePaywallForPro();
   }
 
   function isPro() {
@@ -550,8 +611,10 @@
     const p = problem();
     if (p) return result(...p);
 
-    // If onlyPremium mode is enabled, skip free templates!
-    if (onlyPremium && !isTemplatePro()) {
+    // If onlyPremium mode is enabled, only filter on the template page (never once
+    // inside the editor, where template license metadata is no longer present).
+    const isEditor = Boolean(afterUse) || S.editorPath.test(location.pathname);
+    if (onlyPremium && !isEditor && !opts.isPremium && !isTemplatePro()) {
       return result('skip', 'Skipped: Not a premium template (Premium-only mode enabled)');
     }
 
@@ -564,7 +627,7 @@
         return result('skip', hasPremiumAccount ? 'Paywall encountered on Pro account' : 'Needs Canva Pro / Premium template');
       }
 
-      const use = await waitFor(() => findByText(S.useTemplate), T * 2);
+      const use = await waitFor(() => findUseTemplate(), T * 2);
       if (!use) {
         if (isBlockedByPaywall(hasPremiumAccount)) {
           return result('skip', hasPremiumAccount ? 'Paywall encountered on Pro account' : 'Needs Canva Pro / Premium template');
@@ -579,18 +642,20 @@
 
       await step('use-template');
       const anchor = use.tagName === 'A' ? use : use.closest('a');
+      if (anchor && anchor.target && anchor.target.toLowerCase() !== '_self') {
+        anchor.target = '_self';
+      }
       const href = anchor && anchor.getAttribute('href');
       if (href && href.includes('/design/')) {
         send({ type: 'NAVIGATE_JOB', jobId, url: href });
       } else {
-        const inner = use.querySelector('span, div, p');
-        if (inner && inner !== use) press(inner);
         press(use);
-        if (anchor && anchor !== use) press(anchor);
+        if (anchor && anchor !== use && !anchor.contains(use)) press(anchor);
       }
 
-      // Actively watch for paywall modal, Pro badges, or editor navigation
-      for (let sec = 0; sec < 18; sec++) {
+      // Actively watch for paywall modal or editor navigation
+      const editorWaitSec = Math.max(25, T * 2);
+      for (let sec = 0; sec < editorWaitSec; sec++) {
         await sleep(1000);
         if (isBlockedByPaywall(hasPremiumAccount)) {
           return result('skip', hasPremiumAccount ? 'Paywall encountered on Pro account' : 'Needs Canva Pro / Premium template');
@@ -612,7 +677,10 @@
           return;
         }
 
-        return result('skip', hasPremiumAccount ? 'Could not open editor (timeout or paywall)' : 'Needs Canva Pro / Premium template');
+        if (hasPremiumAccount) {
+          return result('retry', 'Timed out waiting for editor to open');
+        }
+        return result('skip', 'Needs Canva Pro / Premium template');
       }
     }
 
@@ -751,6 +819,7 @@
       format: msg.format,
       hasPremiumAccount: msg.hasPremiumAccount,
       onlyPremium: msg.onlyPremium,
+      isPremium: msg.isPremium,
     }).catch((e) =>
       send({ type: 'RESULT', jobId: msg.jobId, kind: 'retry', error: `Runner error: ${e.message}` })
     );

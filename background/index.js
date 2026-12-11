@@ -1,8 +1,8 @@
 // Service worker start: wires Chrome events to the queue, pacer, tabs and downloads.
 // Listeners are added at the top level so Chrome can wake the worker for them.
-import { update, read, settings, activeJob } from './store.js';
+import { update, read, settings, activeJob, isActive } from './store.js';
 import { tick, finishJob, start, pause, restore, watchdog } from './pacer.js';
-import { injectRunner, closeTab, closeJobTabs, closeWorkerWindow } from './tabs.js';
+import { injectRunner, closeTab, closeJobTabs, closeWorkerWindow, rememberUserFocus, restoreUserFocus, installPageGuards } from './tabs.js';
 import { onCreated, onChanged, onDeterminingFilename, maybeBuildZip } from './downloads.js';
 import { keepAwake } from './notify.js';
 import { countFiles } from '../lib/fileStore.js';
@@ -20,14 +20,9 @@ function setupAlarms() {
 function setupContentSettings() {
   try {
     if (chrome.contentSettings && chrome.contentSettings.popups) {
-      chrome.contentSettings.popups.set({
-        primaryPattern: '*://*.canva.com/*',
-        setting: 'allow',
-      });
-      chrome.contentSettings.popups.set({
-        primaryPattern: '*://canva.com/*',
-        setting: 'allow',
-      });
+      // Clear any popup-allow overrides set by earlier versions so Canva popups
+      // cannot slip past Chrome's popup blocker and steal focus.
+      chrome.contentSettings.popups.clear({});
     }
   } catch (_) {}
 }
@@ -37,12 +32,14 @@ setupContentSettings();
 chrome.runtime.onInstalled.addListener(() => {
   setupAlarms();
   setupContentSettings();
+  rememberUserFocus(null);
   restore();
 });
 
 chrome.runtime.onStartup.addListener(() => {
   setupAlarms();
   setupContentSettings();
+  rememberUserFocus(null);
   restore();
 });
 
@@ -51,11 +48,81 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === 'watchdog') watchdog();
 });
 
+// Track which normal Chrome window (outside the worker window) the user is focused on,
+// so focus can be restored immediately if a Canva tab/popup tries to steal it.
+chrome.windows.onFocusChanged.addListener(async (windowId) => {
+  if (windowId === chrome.windows.WINDOW_ID_NONE) {
+    await chrome.storage.session.set({ chromeFocused: false }).catch(() => {});
+    return;
+  }
+  const [{ workerWindowId }, d] = await Promise.all([
+    chrome.storage.local.get('workerWindowId'),
+    read(),
+  ]);
+  if (windowId === workerWindowId) return;
+  const win = await chrome.windows.get(windowId).catch(() => null);
+  if (!win || win.type !== 'normal') return;
+  const job = activeJob(d);
+  if (job && isActive(job)) {
+    const tabs = await chrome.tabs.query({ windowId }).catch(() => []);
+    const spawnedByJob =
+      tabs.length === 1 &&
+      tabs[0].openerTabId != null &&
+      (tabs[0].openerTabId === job.tabId || tabs[0].openerTabId === job.templateTabId);
+    if (spawnedByJob) return;
+  }
+  await chrome.storage.session.set({ lastUserWindowId: windowId, chromeFocused: true }).catch(() => {});
+});
+
+// If Canva spawns a popup window during an active job, absorb its tab into the
+// background worker window and restore user focus.
+chrome.windows.onCreated.addListener(async (win) => {
+  const [{ workerWindowId }, d, focusState] = await Promise.all([
+    chrome.storage.local.get('workerWindowId'),
+    read(),
+    chrome.storage.session.get(['lastUserWindowId', 'chromeFocused']),
+  ]);
+  const job = activeJob(d);
+  if (!job || !isActive(job) || win.id === workerWindowId || win.type !== 'popup') return;
+  const tabs = await chrome.tabs.query({ windowId: win.id }).catch(() => []);
+  const belongsToJob = tabs.some(
+    (t) => t.openerTabId != null && (t.openerTabId === job.tabId || t.openerTabId === job.templateTabId)
+  );
+  if (!belongsToJob) return;
+  if (workerWindowId != null) {
+    for (const t of tabs) {
+      await chrome.tabs.move(t.id, { windowId: workerWindowId, index: -1 }).catch(() => {});
+    }
+  }
+  await restoreUserFocus(workerWindowId, focusState);
+});
+
 // ---------- tabs ----------
 
 chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
+  if (info.status === 'loading') {
+    const [{ workerWindowId }, d] = await Promise.all([
+      chrome.storage.local.get('workerWindowId'),
+      read(),
+    ]);
+    const job = activeJob(d);
+    if (!job || !isActive(job)) return;
+    if (
+      tabId === job.tabId ||
+      tabId === job.templateTabId ||
+      (workerWindowId != null && tab.windowId === workerWindowId)
+    ) {
+      if (tab.url !== 'about:blank') {
+        await installPageGuards(tabId);
+      }
+    }
+    return;
+  }
   if (info.status !== 'complete') return;
-  const d = await read();
+  const [{ workerWindowId }, d] = await Promise.all([
+    chrome.storage.local.get('workerWindowId'),
+    read(),
+  ]);
   let job = activeJob(d);
   if (!job) return;
   const url = tab.url ? new URL(tab.url) : null;
@@ -72,6 +139,11 @@ chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
     Date.now() - job.updatedAt < 90000
   ) {
     const oldTab = job.tabId;
+    if (workerWindowId != null && tab.windowId !== workerWindowId) {
+      await chrome.tabs.move(tabId, { windowId: workerWindowId, index: -1 }).catch(() => {});
+      await chrome.tabs.update(tabId, { active: true }).catch(() => {});
+      await restoreUserFocus(workerWindowId);
+    }
     await update((x) => {
       const j = x.queue.find((y) => y.id === job.id);
       if (j) {
@@ -103,30 +175,61 @@ chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
     }
   });
   try {
-    await injectRunner(tabId, job.id, afterUse);
+    await injectRunner(tabId, job.id, afterUse, Boolean(job.isPremium));
   } catch (e) {
     await finishJob(job.id, { kind: 'retry', error: `Could not start the runner: ${e.message}` });
   }
 });
 
-// "Use this template" may open the editor in a new tab: follow it.
+// Keep any tab spawned by an active job inside the background worker window
+// and prevent it from stealing focus or disrupting the active job tab.
 chrome.tabs.onCreated.addListener(async (tab) => {
-  const { workerWindowId } = await chrome.storage.local.get('workerWindowId');
-  let oldTemplateTab = null;
-  await update((d) => {
-    const job = activeJob(d);
-    if (!job || job.state !== 'clicking') return;
-    const isOpener = tab.openerTabId != null && tab.openerTabId === job.tabId;
-    const isWorkerNewTab = workerWindowId != null && tab.windowId === workerWindowId && job.step === 'use-template';
-    if (isOpener || isWorkerNewTab) {
-      if (!job.templateTabId) job.templateTabId = job.tabId;
-      oldTemplateTab = job.templateTabId;
-      job.tabId = tab.id;
-      job.updatedAt = Date.now();
+  const [{ workerWindowId }, d, focusState] = await Promise.all([
+    chrome.storage.local.get('workerWindowId'),
+    read(),
+    chrome.storage.session.get(['lastUserWindowId', 'chromeFocused']),
+  ]);
+  const job = activeJob(d);
+  if (!job || !isActive(job)) return;
+
+  const isOpener =
+    tab.openerTabId != null &&
+    (tab.openerTabId === job.tabId || tab.openerTabId === job.templateTabId);
+  const isWorkerNewTab = workerWindowId != null && tab.windowId === workerWindowId;
+  if (!isOpener && !isWorkerNewTab) return;
+
+  const liveTab = await chrome.tabs.get(tab.id).catch(() => null);
+  if (!liveTab) return;
+  if (workerWindowId != null && liveTab.windowId !== workerWindowId) {
+    await chrome.tabs.move(tab.id, { windowId: workerWindowId, index: -1 }).catch(() => {});
+  }
+  await restoreUserFocus(workerWindowId, focusState);
+  await installPageGuards(tab.id);
+
+  if (job.state === 'clicking' && job.step === 'use-template') {
+    let oldTemplateTab = null;
+    await update((x) => {
+      const j = activeJob(x);
+      if (!j || j.id !== job.id || j.state !== 'clicking') return;
+      if (!j.templateTabId) j.templateTabId = j.tabId;
+      oldTemplateTab = j.templateTabId;
+      j.tabId = tab.id;
+      j.updatedAt = Date.now();
+    });
+    if (workerWindowId != null) {
+      await chrome.tabs.update(tab.id, { active: true }).catch(() => {});
+      await restoreUserFocus(workerWindowId, focusState);
     }
-  });
-  if (oldTemplateTab != null && oldTemplateTab !== tab.id) {
-    setTimeout(() => closeTab(oldTemplateTab), 1500);
+    if (oldTemplateTab != null && oldTemplateTab !== tab.id) {
+      setTimeout(() => closeTab(oldTemplateTab), 1500);
+    }
+  } else if (tab.id !== job.tabId) {
+    // Stray tab opened during clicking/downloading (e.g. a download redirect tab):
+    // keep the active job tab selected inside workerWindowId so it stays hidden.
+    if (job.tabId != null) {
+      await chrome.tabs.update(job.tabId, { active: true }).catch(() => {});
+      await restoreUserFocus(workerWindowId, focusState);
+    }
   }
 });
 
@@ -487,15 +590,18 @@ const handlers = {
     if (!job || job.id !== m.jobId || !job.tabId || !fromJobTab(job, sender)) return;
     try {
       const u = new URL(m.url, 'https://www.canva.com');
-      if (/(^|\.)canva\.com$/.test(u.hostname) && /^\/design/.test(u.pathname)) {
-        await update((x) => {
-          const j = x.queue.find((y) => y.id === job.id);
-          if (j) {
-            j.step = 'use-template';
-            j.updatedAt = Date.now();
-          }
-        });
-        await chrome.tabs.update(job.tabId, { url: u.href, active: true });
+      const isTemplateLaunch = /^\/(design|create)\b/.test(u.pathname) || /^\/templates\/[^/]+\/use\b/.test(u.pathname);
+      if (/(^|\.)canva\.com$/.test(u.hostname) && (isTemplateLaunch || /^\/(login|signup)\b/.test(u.pathname))) {
+        if (isTemplateLaunch) {
+          await update((x) => {
+            const j = x.queue.find((y) => y.id === job.id);
+            if (j) {
+              j.step = 'use-template';
+              j.updatedAt = Date.now();
+            }
+          });
+        }
+        await chrome.tabs.update(job.tabId, { url: u.href });
       }
     } catch (_) {}
   },
